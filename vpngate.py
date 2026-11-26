@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -964,11 +965,25 @@ def main() -> None:
 
     log("CLOUDFLARE WORKER", f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s")
 
+    # 集中统计失败原因：Worker 侧故障（例如 Cloudflare 大面积异常时统一返回
+    # "TCP Loop detected"）时，所有节点会是同一个错误，这里直接暴露出来，
+    # 避免被"全部失败"这一句掩盖。
+    top_error = ""
+    if failed:
+        counter = Counter((r.get("error") or "未知错误") for r in failed)
+        top_error, top_count = counter.most_common(1)[0]
+        if top_count == len(failed):
+            log("CLOUDFLARE WORKER", f"全部失败原因相同: {top_error}")
+        else:
+            detail = "; ".join(f"{err} x{count}" for err, count in counter.most_common(3))
+            log("CLOUDFLARE WORKER", f"主要失败原因: {detail}")
+
     if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
         die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
 
     if unique_nodes and not success:
-        die("RESULT", "所有节点检测失败，本次不发布（保留上一次产物）")
+        reason = f"（{top_error}）" if top_error else ""
+        die("RESULT", f"所有节点检测失败{reason}，本次不发布（保留上一次产物）")
 
     ratio = len(success) / len(unique_nodes) if unique_nodes else 0.0
     if cfg.min_success_ratio > 0 and ratio < cfg.min_success_ratio:

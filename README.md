@@ -43,21 +43,25 @@ GitHub Actions (手动或 cron)
    - 仪表盘：`https://<你的用户名>.github.io/<仓库名>/`
 5. 把订阅地址填入 edgetunnel 后台的「自定义优选 IP / 订阅」中。
 
-## 自动更新（可选）
+## 自动更新
 
-模板默认**不配置定时任务**，避免给你的仓库带来意外消耗。需要自动更新时，在 `.github/workflows/check.yml` 里取消注释：
+本仓库**已开启每 30 分钟自动更新**（`.github/workflows/check.yml`）：
 
 ```yaml
 on:
   schedule:
     - cron: '*/30 * * * *'
+  workflow_dispatch:
 ```
 
 注意事项：
 
-- GitHub 的定时任务最小间隔约 5 分钟，但实际通常会延迟几分钟，不保证准点。
-- 仓库连续 60 天没有提交，定时任务会被 GitHub 自动停用。
+- GitHub 的定时任务最小间隔约 5 分钟，但实际通常会延迟几分钟到十几分钟，不保证准点。
+- 新建 / Fork 出来的仓库，定时任务需要一段时间才会被 GitHub 注册；刚开启后 30–60 分钟内没看到自动运行属正常，期间可手动 `Run workflow` 验证。
+- 仓库连续 60 天没有提交，定时任务会被 GitHub 自动停用（推一次提交即可恢复）。
 - 需要固定时间就写 UTC 时间，例如北京时间 08:00 = `0 0 * * *`。
+- 想临时提升频率，直接在 `cron` 里改；想彻底关掉，删掉 `schedule` 段即可。
+- 如果长时间仍然没有自动运行，可以用第三方定时服务（如 cron-job.org）调用 GitHub 的 `workflow_dispatch` API 作为兜底。
 
 ## 配置项
 
@@ -75,7 +79,7 @@ on:
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `20` | 每个国家/地区写入 nodes.txt 的住宅节点上限 |
 | `MAX_DATACENTER_PER_COUNTRY` | `10` | 每个国家/地区写入 nodes.txt 的机房节点上限 |
 | `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置池 | 自定义优选域名池，逗号分隔，可带端口，如 `a.com:443,b.com:8443` |
-| `OPTIMAL_API` | `https://cf.090227.xyz/ct?ips=6&port=443` | 优选 API；返回每行一个 `IP:端口` 或 IPv6，支持逗号分隔多个 |
+| `OPTIMAL_API` | 空 | 优选 API，可逗号分隔多个；返回每行一个 `IP:端口` 或 IPv6。留空时只用 `EDGE_HOSTS` 静态池 |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
 | `VPNGATE_API` / `VPNGATE_MIRROR` | 官方 API / 内置镜像 | 数据源，一般不用改 |
 | `NODES_URL` | 自动推导 | 仅用于日志展示；默认按 `GITHUB_REPOSITORY` 推导 |
@@ -168,6 +172,16 @@ A：先确认 Worker 地址能手动访问：浏览器打开
 
 **Q：Worker 全部请求异常 / 节点全红**
 A：流水线会**拒绝发布**并保留上一次结果，这是预期行为，避免你的订阅被清空。
+
+**Q：Worker 返回 `TCP Loop detected`，或直接 HTTP 530**
+A：这是 Cloudflare 侧的问题（检查
+[Cloudflare Status](https://www.cloudflarestatus.com/) 的 Workers 状态），不是你的配置写错了。
+表现为 Worker 对**所有**目标都返回同一个错误（连 `8.8.8.8:443` 也一样），此时任何节点都测不出来。
+等 Cloudflare 恢复后重新运行即可；期间流水线会拒绝发布，线上订阅保持上一份可用数据。
+
+**Q：第一次提交后定时任务一直没跑**
+A：Fork 仓库的 `schedule` 需要 GitHub 侧注册，通常要等 30–60 分钟；期间先手动 `Run workflow`
+确认流程本身没问题。若超过一天仍不触发，用第三方定时服务调 `workflow_dispatch` API 兜底。
 
 **Q：成功数很少**
 A：VPN Gate 免费节点本身不稳定，且 Cloudflare 免费套餐的 CPU 配额可能不足以完成 SSTP 握手。可先用 `MAX_CHECK_NODES=10` 抽样确认，再考虑换自建检测机。
