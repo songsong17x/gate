@@ -10,6 +10,7 @@
 
 - 只用 VPN Gate 的 TCP 节点（VPN Gate 的 TCP 端口即 SSTP 端口），并发检测
 - Cloudflare Worker 检测真实出口 IP、ASN、机房/住宅属性、延迟
+- 检测 Worker 不可用时（平台故障 / 配额问题）自动降级为 TCP 可达性检测，仍会更新订阅
 - 检测结果自动按国家/地区归类，住宅出口优先
 - 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、订阅文件（`nodes.txt`）
 - 源站失败自动回退镜像；检测整体失败时**拒绝发布**，不会用空结果覆盖你上一份订阅
@@ -24,6 +25,7 @@ GitHub Actions (手动或 cron)
         ├─ 解析 OpenVPN 配置 → 只保留 proto tcp → 得到 SSTP 候选
         ├─ 去重 + 按 Ping 预排序 +（可选）截断
         ├─ 并发请求 Cloudflare Worker: /check?sstp=vpn:vpn@host:port
+        │    └─ Worker 平台故障时（CHECK_MODE=auto）降级为本地 TCP 端口探测
         ├─ 合并静态优选域名 + 优选 API 端点
         └─ 生成 public/{data.json,index.html,nodes.txt}
                     │
@@ -70,6 +72,7 @@ on:
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流由 Secret `DOMAIN` 拼出 |
+| `CHECK_MODE` | `worker` | `worker`：只用 Worker；`tcp`：只用 TCP 可达性检测；`auto`：先用 Worker 预检，不可用时自动降级（工作流默认 `auto`） |
 | `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host |
 | `CHECK_CONCURRENCY` | `32` | 并发检测数，建议 16–32 |
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
@@ -99,6 +102,9 @@ on:
 - 同一链接不会重复出现
 
 ### `data.json`（schema_version = 1）
+
+`check_mode` 字段说明本轮检测方式：`worker` = 经检测 Worker 完整验证（含出口 IP/ASN/住宅属性），
+`tcp` = Worker 不可用时的降级模式（只验证 TCP 可达，`residential` 全为 `unknown`）。
 
 下面只截取 1 个国家/1 个节点做示例，真实文件包含全部检测结果。
 
@@ -177,7 +183,9 @@ A：流水线会**拒绝发布**并保留上一次结果，这是预期行为，
 A：这是 Cloudflare 侧的问题（检查
 [Cloudflare Status](https://www.cloudflarestatus.com/) 的 Workers 状态），不是你的配置写错了。
 表现为 Worker 对**所有**目标都返回同一个错误（连 `8.8.8.8:443` 也一样），此时任何节点都测不出来。
-等 Cloudflare 恢复后重新运行即可；期间流水线会拒绝发布，线上订阅保持上一份可用数据。
+工作流默认 `CHECK_MODE=auto`：预检发现这类平台级错误会自动降级为 **TCP 可达性检测**，
+订阅照常更新，只是 `residential` 会全部是 `unknown`，页面上会显示降级提示。
+想强制只用 Worker 就设 `CHECK_MODE=worker`（Worker 坏掉时本轮拒绝发布，保留旧产物）。
 
 **Q：第一次提交后定时任务一直没跑**
 A：Fork 仓库的 `schedule` 需要 GitHub 侧注册，通常要等 30–60 分钟；期间先手动 `Run workflow`

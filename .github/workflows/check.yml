@@ -18,6 +18,10 @@ on:
         description: '单节点检测超时（秒）'
         required: false
         default: '25'
+      mode:
+        description: '检测模式：auto（Worker 不可用时自动降级）/ worker / tcp'
+        required: false
+        default: 'auto'
 
 permissions:
   contents: read
@@ -64,6 +68,7 @@ jobs:
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
+          CHECK_MODE: ${{ github.event.inputs.mode || 'auto' }}
           MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
 

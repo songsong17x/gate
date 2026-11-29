@@ -28,6 +28,7 @@ def make_config(**overrides):
         min_success_ratio=0.0,
         max_residential_per_country=20,
         max_datacenter_per_country=10,
+        check_mode="worker",
     )
     values.update(overrides)
     return vpngate.Config(**values)
@@ -299,3 +300,89 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+# ---------------------------------------------------------------------------
+# 检测模式与 TCP 兜底
+# ---------------------------------------------------------------------------
+def test_check_mode_defaults_to_worker(monkeypatch):
+    monkeypatch.setenv("CHECK_WORKER", "https://abc.workers.dev/check?sstp=vpn:vpn@")
+    monkeypatch.delenv("CHECK_MODE", raising=False)
+    assert vpngate.Config.load().check_mode == "worker"
+
+
+def test_check_mode_rejects_unknown_value(monkeypatch):
+    monkeypatch.setenv("CHECK_WORKER", "https://abc.workers.dev/check?sstp=vpn:vpn@")
+    monkeypatch.setenv("CHECK_MODE", "bogus")
+    with pytest.raises(ConfigError):
+        vpngate.Config.load()
+
+
+def test_check_one_tcp_reachable(tcp_listener):
+    node = Node("127.0.0.1", tcp_listener, "127.0.0.1", "Japan", "JP")
+    result = vpngate.check_one_tcp(node, timeout=2.0)
+    assert result["success"] is True
+    assert result["check_mode"] == "tcp"
+    assert result["residential"] == "unknown"
+    assert result["latency_ms"] >= 1
+    assert result["error"] is None
+
+
+def test_check_one_tcp_unreachable():
+    node = Node("127.0.0.1", 1, "127.0.0.1", "Japan", "JP")
+    result = vpngate.check_one_tcp(node, timeout=0.5)
+    assert result["success"] is False
+    assert result["check_mode"] == "tcp"
+    assert result["error"]
+
+
+def _fake_session(payload, status_code=200):
+    class FakeResponse:
+        def __init__(self):
+            self.status_code = status_code
+
+        def json(self):
+            return payload
+
+    class FakeSession:
+        def get(self, url, timeout=None):  # noqa: ARG002 - 鸭子类型
+            return FakeResponse()
+
+    return FakeSession()
+
+
+def test_worker_available_flags_platform_error():
+    session = _fake_session(
+        {"success": False, "error": "TCP Loop detected, contact us if this doesn't seem right."}
+    )
+    ok, reason = vpngate.worker_available(make_config(), session)
+    assert ok is False
+    assert "TCP Loop" in reason
+
+
+def test_worker_available_accepts_normal_node_failure():
+    session = _fake_session({"success": False, "error": "Proxy connection timed out"})
+    ok, reason = vpngate.worker_available(make_config(), session)
+    assert ok is True
+    assert reason == ""
+
+
+def test_worker_available_flags_non_200():
+    ok, reason = vpngate.worker_available(make_config(), _fake_session({}, status_code=530))
+    assert ok is False
+    assert "530" in reason
+
+
+def test_build_outputs_records_check_mode():
+    data = vpngate.build_outputs(
+        results=[],
+        raw_count=0,
+        sstp_count=0,
+        source="test",
+        worker_host="worker.example.com",
+        duration_s=1.0,
+        timed_out=0,
+        check_mode="tcp",
+    )
+    assert data["check_mode"] == "tcp"
+    assert data["stats"]["check_mode"] == "tcp"

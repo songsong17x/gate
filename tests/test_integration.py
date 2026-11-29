@@ -18,14 +18,14 @@ def b64(text: str) -> str:
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
-def make_csv() -> str:
-    tcp = b64("proto tcp\nremote 203.0.113.9 443\n")
+def make_csv(host: str = "public-vpn-1", ip: str = "203.0.113.9", port: int = 443) -> str:
+    tcp = b64(f"proto tcp\nremote {ip} {port}\n")
     udp = b64("proto udp\nremote 203.0.113.10 1194\n")
     return "\n".join(
         [
             "*",
             HEADER,
-            f"public-vpn-1,203.0.113.9,1000,12,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp}",
+            f"{host},{ip},1000,12,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp}",
             f"public-vpn-2,203.0.113.10,900,80,1000000,Japan,JP,1,1,1,1,2weeks,op,,{udp}",
             "*",
         ]
@@ -103,7 +103,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO"):
+    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "CHECK_MODE"):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
@@ -161,3 +161,42 @@ def test_derive_nodes_url_uses_github_repository(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "someone/gate")
     monkeypatch.delenv("NODES_URL", raising=False)
     assert vpngate.derive_nodes_url() == "https://someone.github.io/gate/nodes.txt"
+
+
+def test_tcp_mode_publishes_reachable_nodes(server, monkeypatch, tmp_path, tcp_listener):
+    base = server(
+        make_csv(host="127.0.0.1", ip="127.0.0.1", port=tcp_listener),
+        CHECK_FAIL,
+    )
+    public_dir = tmp_path / "public"
+    prepare_env(monkeypatch, base, public_dir, CHECK_MODE="tcp")
+
+    vpngate.main()
+
+    data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+    assert data["check_mode"] == "tcp"
+    assert data["stats"]["success"] == 1
+    assert data["countries"]["JP"]["nodes"][0]["residential"] == "unknown"
+
+    nodes_text = (public_dir / "nodes.txt").read_text(encoding="utf-8")
+    assert "未知" in nodes_text
+    assert "sstp://vpn:vpn@127.0.0.1:" in nodes_text
+
+
+def test_auto_mode_falls_back_to_tcp_when_worker_is_broken(server, monkeypatch, tmp_path, tcp_listener):
+    broken_worker = {
+        "success": False,
+        "error": "TCP Loop detected, contact us if this doesn't seem right.",
+    }
+    base = server(
+        make_csv(host="127.0.0.1", ip="127.0.0.1", port=tcp_listener),
+        broken_worker,
+    )
+    public_dir = tmp_path / "public"
+    prepare_env(monkeypatch, base, public_dir, CHECK_MODE="auto")
+
+    vpngate.main()
+
+    data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+    assert data["check_mode"] == "tcp"
+    assert data["stats"]["success"] == 1

@@ -100,6 +100,15 @@
     .muted { color: #656d76; }
     .grow { flex: 1 1 auto; }
     .empty { color: #656d76; text-align: center; padding: 40px 0; }
+    .mode-note {
+      margin: 0 0 14px;
+      padding: 10px 14px;
+      border: 1px solid #f0d69a;
+      border-radius: 8px;
+      background: #fff8e5;
+      color: #9a6700;
+      font-size: 13px;
+    }
     footer { margin-top: 24px; color: #656d76; font-size: 12px; }
     footer code { background: #eef1f4; padding: 1px 6px; border-radius: 6px; }
     .toast {
@@ -134,6 +143,7 @@
     </header>
 
     <div class="stats" id="stats"></div>
+    <div class="mode-note" id="mode-note" hidden></div>
 
     <div class="toolbar">
       <input id="search" type="search" placeholder="搜索主机 / 国家 / 运营商，例如 japan、ntt" />
@@ -225,6 +235,16 @@
           '｜Worker：' + (d.worker_host || '未知');
         document.getElementById('sub-url').textContent =
           location.origin + location.pathname.replace(/[^/]*$/, '') + 'nodes.txt';
+
+        var note = document.getElementById('mode-note');
+        if (d.check_mode === 'tcp') {
+          note.hidden = false;
+          note.textContent = '当前为 TCP 可达性检测（检测 Worker 不可用时的降级模式）：' +
+            '只验证端口能否连接，未验证出口 IP 与住宅/机房属性。';
+        } else {
+          note.hidden = true;
+          note.textContent = '';
+        }
       }
 
       function nodeMatches(node, country) {

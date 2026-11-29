@@ -21,13 +21,15 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from functools import partial
+from typing import Any, Callable, Iterable
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -53,6 +55,20 @@ DEFAULT_VPNGATE_MIRROR = (
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
 )
 DEFAULT_OPTIMAL_API = ""
+
+CHECK_MODES = ("worker", "auto", "tcp")
+
+# Worker 预检：用保留地址（TEST-NET-1，永远不可路由）探测一次。
+# Worker 正常时这里只会得到连接超时/拒绝；若 Worker 自身或 Cloudflare 出网故障，
+# 会返回平台级错误（例如 TCP Loop detected），据此决定是否降级到 TCP 可达性检测。
+WORKER_PROBE_TARGET = "192.0.2.1:443"
+WORKER_DOWN_MARKERS = (
+    "tcp loop detected",
+    "worker threw exception",
+    "error 1001",
+    "error 1016",
+    "error 1101",
+)
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -290,6 +306,7 @@ class Config:
     min_success_ratio: float
     max_residential_per_country: int
     max_datacenter_per_country: int
+    check_mode: str = "worker"
 
     @classmethod
     def load(cls) -> "Config":
@@ -306,6 +323,12 @@ class Config:
         edge_hosts = parse_edge_hosts(static_raw) if static_raw else []
         if not edge_hosts:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
+
+        mode = (os.environ.get("CHECK_MODE", "").strip() or "worker").lower()
+        if mode not in CHECK_MODES:
+            raise ConfigError(
+                f"CHECK_MODE 只能是 {'/'.join(CHECK_MODES)}，当前值：{mode!r}"
+            )
 
         return cls(
             vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
@@ -324,6 +347,7 @@ class Config:
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
             max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 10),
+            check_mode=mode,
         )
 
 
@@ -621,6 +645,7 @@ def check_one(
             "error": None,
             "worker_error": False,
             "residential": "unknown",
+            "check_mode": "worker",
         }
     )
     url = worker_base + quote(f"{node.host}:{node.port}", safe="")
@@ -665,26 +690,85 @@ def check_one(
         return result
 
 
+def worker_available(cfg: Config, session: requests.Session) -> tuple[bool, str]:
+    """预检检测 Worker，区分「节点不可用」与「Worker / Cloudflare 平台级故障」。
+
+    探测目标用保留地址（TEST-NET-1），正常 Worker 只会给出连接超时或拒绝；
+    一旦返回 TCP Loop detected 这类平台级错误，就说明 Worker 出网已经不可用，
+    此时继续逐个检测只会得到 88 条同样的失败。
+    """
+    url = cfg.worker_base + quote(WORKER_PROBE_TARGET, safe="")
+    try:
+        response = session.get(url, timeout=min(20.0, max(5.0, cfg.check_timeout)))
+    except Exception as exc:  # noqa: BLE001 - 预检失败一律视为不可用
+        return False, f"{type(exc).__name__}: {exc}"
+    if response.status_code != 200:
+        return False, f"HTTP {response.status_code}"
+    try:
+        payload = response.json()
+    except ValueError:
+        return False, "返回内容不是 JSON"
+    if payload.get("success"):
+        return True, ""
+    error = str(payload.get("error") or "")
+    lowered = error.lower()
+    if any(marker in lowered for marker in WORKER_DOWN_MARKERS):
+        return False, error
+    return True, ""
+
+
+def check_one_tcp(node: Node, timeout: float) -> dict[str, Any]:
+    """不经过 Worker 的兜底检测：只验证 TCP 端口能否连接。
+
+    拿不到出口 IP / ASN，因此 residential 固定为 unknown；国家/地区信息仍来自
+    VPN Gate 元数据，产物结构保持不变。
+    """
+    result: dict[str, Any] = node.to_dict()
+    result.update(
+        {
+            "protocol": "sstp",
+            "link": f"sstp://vpn:vpn@{node.host}:{node.port}",
+            "status": "failed",
+            "success": False,
+            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "exit": None,
+            "latency_ms": None,
+            "colo": None,
+            "error": None,
+            "worker_error": False,
+            "residential": "unknown",
+            "check_mode": "tcp",
+        }
+    )
+    started = time.monotonic()
+    try:
+        with socket.create_connection((node.host, node.port), timeout=timeout):
+            pass
+        result["success"] = True
+        result["status"] = "reachable"
+        result["latency_ms"] = max(1, int((time.monotonic() - started) * 1000))
+    except Exception as exc:  # noqa: BLE001 - 单个节点不可达属于正常情况
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
 def check_all(
     nodes: list[Node],
-    session: requests.Session,
     cfg: Config,
+    check_fn: Callable[[Node], dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
     """并发检测；返回 (结果列表, 因整体超时未完成的数量)。"""
     results: list[dict[str, Any]] = []
     deadline = time.monotonic() + cfg.deadline_s
     with ThreadPoolExecutor(max_workers=cfg.concurrency) as pool:
-        futures = {
-            pool.submit(check_one, node, session, cfg.worker_base, cfg.check_timeout): node
-            for node in nodes
-        }
+        futures = {pool.submit(check_fn, node): node for node in nodes}
         pending = set(futures)
         try:
             for future in as_completed(pending, timeout=max(0.1, deadline - time.monotonic())):
                 pending.discard(future)
                 results.append(future.result())
         except TimeoutError:
-            log("CLOUDFLARE WORKER", f"整体检测超时（{cfg.deadline_s:.0f}s），未完成的节点按失败处理")
+            log("CHECK", f"整体检测超时（{cfg.deadline_s:.0f}s），未完成的节点按失败处理")
 
     timed_out = 0
     for future in pending:
@@ -780,6 +864,7 @@ def build_outputs(
     worker_host: str,
     duration_s: float,
     timed_out: int,
+    check_mode: str = "worker",
 ) -> dict[str, Any]:
     available = [r for r in results if r.get("success")]
     countries: dict[str, dict[str, Any]] = {}
@@ -814,12 +899,14 @@ def build_outputs(
         "residential_est": sum(1 for n in available if n.get("residential") == "residential"),
         "datacenter_est": sum(1 for n in available if n.get("residential") == "datacenter"),
         "unknown_est": sum(1 for n in available if n.get("residential") == "unknown"),
+        "check_mode": check_mode,
     }
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "source": source,
         "worker_host": worker_host,
+        "check_mode": check_mode,
         "duration_s": round(duration_s, 1),
         "stats": stats,
         "countries": countries,
@@ -913,6 +1000,7 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         f"| 发布节点行数 | {nodes_count} |\n",
         f"| 用时 | {data['duration_s']}s |\n",
         f"| 数据源 | {data['source']} |\n",
+        f"| 检测模式 | {data.get('check_mode', 'worker')} |\n",
     ]
     top = sorted(data["countries"].values(), key=lambda g: -g["count"])[:5]
     if top:
@@ -953,17 +1041,41 @@ def main() -> None:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
 
     log("VPN GATE", f"原始节点 {raw_count}, SSTP {sstp_count}, 去重后 {len(unique_nodes)}")
-    log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
+
+    mode = cfg.check_mode
+    if mode == "auto":
+        available_worker, reason = worker_available(cfg, session)
+        mode = "worker" if available_worker else "tcp"
+        if available_worker:
+            log("CLOUDFLARE WORKER", "Worker 预检通过，使用 Worker 检测（含出口属性）")
+        else:
+            log("CLOUDFLARE WORKER", f"Worker 预检失败（{reason or '未知原因'}），本轮降级为 TCP 可达性检测")
+    elif mode == "tcp":
+        log("TCP CHECK", "按 CHECK_MODE=tcp 跳过 Worker，只做 TCP 可达性检测")
+
+    check_fn: Callable[[Node], dict[str, Any]]
+    if mode == "tcp":
+        check_fn = partial(check_one_tcp, timeout=cfg.check_timeout)
+    else:
+        check_fn = partial(
+            check_one,
+            session=session,
+            worker_base=cfg.worker_base,
+            timeout=cfg.check_timeout,
+        )
+
+    log("CHECK", f"提交检测: {len(unique_nodes)}（模式: {mode}）")
 
     check_started = time.time()
-    results, timed_out = check_all(unique_nodes, session, cfg)
+    results, timed_out = check_all(unique_nodes, cfg, check_fn)
     elapsed = time.time() - check_started
 
     success = [r for r in results if r.get("success")]
     failed = [r for r in results if not r.get("success")]
     worker_errors = [r for r in failed if r.get("worker_error")]
+    section = "CLOUDFLARE WORKER" if mode == "worker" else "TCP CHECK"
 
-    log("CLOUDFLARE WORKER", f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s")
+    log(section, f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s")
 
     # 集中统计失败原因：Worker 侧故障（例如 Cloudflare 大面积异常时统一返回
     # "TCP Loop detected"）时，所有节点会是同一个错误，这里直接暴露出来，
@@ -973,13 +1085,13 @@ def main() -> None:
         counter = Counter((r.get("error") or "未知错误") for r in failed)
         top_error, top_count = counter.most_common(1)[0]
         if top_count == len(failed):
-            log("CLOUDFLARE WORKER", f"全部失败原因相同: {top_error}")
+            log(section, f"全部失败原因相同: {top_error}")
         else:
             detail = "; ".join(f"{err} x{count}" for err, count in counter.most_common(3))
-            log("CLOUDFLARE WORKER", f"主要失败原因: {detail}")
+            log(section, f"主要失败原因: {detail}")
 
     if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
-        die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
+        die(section, "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
 
     if unique_nodes and not success:
         reason = f"（{top_error}）" if top_error else ""
@@ -1002,12 +1114,13 @@ def main() -> None:
         worker_host=worker_host,
         duration_s=time.time() - started,
         timed_out=timed_out,
+        check_mode=mode,
     )
 
     edge_hosts = get_combined_edge_hosts(cfg, session)
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
-    log("RESULT", f"可用节点 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
+    log("RESULT", f"可用节点 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行（模式: {mode}）")
     log("WEBSITE", f"生成 {os.path.relpath(data_path, REPO_DIR)}")
     log("WEBSITE", f"生成 {os.path.relpath(html_path, REPO_DIR)}")
     log("WEBSITE", f"生成 {os.path.relpath(nodes_path, REPO_DIR)}")
