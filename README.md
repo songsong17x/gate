@@ -65,6 +65,27 @@ on:
 - 想临时提升频率，直接在 `cron` 里改；想彻底关掉，删掉 `schedule` 段即可。
 - 如果长时间仍然没有自动运行，可以用第三方定时服务（如 cron-job.org）调用 GitHub 的 `workflow_dispatch` API 作为兜底。
 
+### 本地兜底触发（GitHub 定时事件不生效时）
+
+少数仓库/账号上 GitHub 的 `schedule` 与 `push` 事件不会触发工作流（本仓库当前即如此），
+只有 `workflow_dispatch` 可用。此时可以用 `scripts/dispatch-check.ps1` 从本机定时调用：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dispatch-check.ps1
+```
+
+脚本通过 `git credential fill` 读取本机已保存的 GitHub 凭据，**不保存任何密钥**；
+运行日志写在 `%LOCALAPPDATA%\gate-dispatch\dispatch.log`。
+
+注册为每 30 分钟一次的计划任务（把路径换成你的仓库目录）：
+
+```powershell
+schtasks /Create /TN GateSubscriptionRefresh /SC MINUTE /MO 30 /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"C:\path\to\gate\scripts\dispatch-check.ps1\"" /F
+```
+
+- 删除：`schtasks /Delete /TN GateSubscriptionRefresh /F`
+- 前提：触发时这台电脑要开机联网；关机/休眠期间不会更新。
+
 ## 配置项
 
 全部通过环境变量传入，工作流里已经处理好常用的几个。
