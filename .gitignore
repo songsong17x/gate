@@ -19,3 +19,9 @@ Thumbs.db
 *.tmp-*
 .tmp_*
 pytest-of-*/
+# 本地部署用的第三方 Worker 包（体积大，不入库）
+edg/
+
+.cf-token
+
+sstp/
